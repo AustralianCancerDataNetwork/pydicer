@@ -1,4 +1,5 @@
 import logging
+import re
 from pathlib import Path
 import pydicom
 import SimpleITK as sitk
@@ -8,6 +9,30 @@ from platipy.dicom.io.rtstruct_to_nifti import transform_point_set_from_dicom_st
 from platipy.imaging.utils.io import write_nrrd_structure_set
 
 logger = logging.getLogger(__name__)
+
+
+def _mask_filenames(names, prefix, image_name):
+    """Keep valid names available even when a preceding name needs cleaning."""
+    reserved = {f"{prefix}{name}.nii.gz".casefold() for name in names}
+    used = {image_name.casefold()} if image_name else set()
+
+    for name in names:
+        clean = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", name).rstrip(" .") or "Structure"
+        stem = f"{prefix}{clean}"
+        # Windows reserves device names even when followed by an extension.
+        if re.match(r"^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]) *(\.|$)", stem, re.I):
+            stem = f"_{stem}"
+
+        filename = f"{stem}.nii.gz"
+        original = f"{prefix}{name}.nii.gz"
+        suffix = 0
+        while filename.casefold() in used or (
+            filename != original and filename.casefold() in reserved
+        ):
+            suffix += 1
+            filename = f"{stem}_{suffix}.nii.gz"
+        used.add(filename.casefold())
+        yield filename
 
 
 def convert_rtstruct(
@@ -20,7 +45,8 @@ def convert_rtstruct(
 ):
     """Convert a DICOM RTSTRUCT to NIFTI masks.
 
-    The masks are stored as NIFTI files in the output directory
+    Mask filenames omit invalid characters and use numbered suffixes to avoid
+    case-insensitive collisions within a structure set.
 
     Args:
         dcm_img (list|SimpleITK.Image): List of DICOM paths (as str) to use as the reference image
@@ -71,9 +97,13 @@ def convert_rtstruct(
         dicom_image, dicom_struct, spacing
     )
 
+    image_name = None
+    if image_output_path is not None and image_output_path.parent == output_dir:
+        image_name = image_output_path.name
+
+    filenames = list(_mask_filenames(struct_name_sequence, prefix, image_name))
     for struct_index, struct_image in enumerate(struct_list):
-        out_name = f"{prefix}{struct_name_sequence[struct_index]}.nii.gz"
-        out_name = output_dir.joinpath(out_name)
+        out_name = output_dir.joinpath(filenames[struct_index])
         logger.debug("Writing file to: %s", out_name)
         sitk.WriteImage(struct_image, str(out_name))
 
